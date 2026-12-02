@@ -209,13 +209,14 @@ var S=null, ref=null, writing=false, queued=false, tab='today', dirty=false;
 var editing=null, addOpen=false, delArm=null;
 var draft={name:'',floor:1,min:5,every:3};
 var DATE_RE=/^\d{4}-\d{2}-\d{2}$/;
-function defaults(){return {v:1,ts:0,rooms:{},custom:[],route:'floor',budget:60,day:null};}
+function defaults(){return {v:1,ts:0,rooms:{},custom:[],route:'floor',mode:'min',amt:15,day:null};}
 function sanitize(x){
   var s=defaults();
   if(!x||typeof x!=='object') {rebuild(s);return s;}
   s.ts=typeof x.ts==='number'?x.ts:0;
   if(x.route==='urgent') s.route='urgent';
-  if([30,45,60].indexOf(x.budget)>=0) s.budget=x.budget;
+  if(x.mode==='count'&&x.amt===2){s.mode='count';s.amt=2;}
+  else if(x.mode==='min'&&[15,30,45,60].indexOf(x.amt)>=0){s.amt=x.amt;}
   var seen={};
   (Array.isArray(x.custom)?x.custom:[]).slice(0,MAXCUSTOM).forEach(function(c){
     if(!c||typeof c.id!=='string'||!/^c-[a-z0-9]{3,20}$/.test(c.id)||seen[c.id]) return;
@@ -249,7 +250,9 @@ function sanitize(x){
       manual:(Array.isArray(d.manual)?d.manual:[]).filter(function(i){return BYID[i];}),
       phase:PHASES.indexOf(d.phase)>=0?d.phase:'idle',
       idx:Number.isInteger(d.idx)&&d.idx<stops.length?d.idx:-1,
-      rem:Math.max(0,+d.rem||0),endAt:+d.endAt||0
+      rem:Math.max(0,+d.rem||0),endAt:+d.endAt||0,
+      skipped:(Array.isArray(d.skipped)?d.skipped:[]).filter(function(i){return BYID[i];}),
+      tn:Math.max(0,Math.round(+d.tn||0)),tm:Math.max(0,Math.round(+d.tm||0))
     };
   }
   return s;
@@ -299,7 +302,7 @@ function connect(){
             try{remote=sanitize(JSON.parse(snap.data().json));}catch(e){}
             if(remote&&remote.ts>S.ts){
               S=remote;normalize();
-              if(!S.day||S.day.date!==todayStr()) buildDay();
+              if(!S.day||S.day.date!==todayStr()) newDay();
               localSave();render();return;
             }
             rebuild(S);
@@ -312,7 +315,7 @@ function connect(){
 }
 
 /* ---------- planning ---------- */
-function planStops(manual){
+function planStops(manual,skipped){
   var ti=dayIdx(todayStr());
   var info=ROOMS.map(function(r){
     var c=cfg(r);
@@ -321,18 +324,23 @@ function planStops(manual){
     return {r:r,c:c,ratio:ratio,u:ratio*WF[r.w]+r.acc*0.03+(r.must&&ratio>=1?10:0)};
   });
   var picked=[],used=0;
-  info.filter(function(x){return manual.indexOf(x.r.id)>=0;}).forEach(function(x){picked.push(x);used+=effMin(x.c);});
-  info.filter(function(x){return manual.indexOf(x.r.id)<0&&x.ratio>=0.5;})
+  var cap=S.mode==='count'?Infinity:S.amt, maxN=S.mode==='count'?S.amt:Infinity;
+  info.filter(function(x){return manual.indexOf(x.r.id)>=0&&x.c.last!==todayStr();}).forEach(function(x){picked.push(x);used+=effMin(x.c);});
+  info.filter(function(x){return manual.indexOf(x.r.id)<0&&skipped.indexOf(x.r.id)<0&&x.ratio>=0.5;})
     .sort(function(a,b){return b.u-a.u;})
-    .forEach(function(x){var m=effMin(x.c);if(used+m<=S.budget){picked.push(x);used+=m;}});
+    .forEach(function(x){var m=effMin(x.c);if(picked.length<maxN&&used+m<=cap){picked.push(x);used+=m;}});
   if(S.route==='floor') picked.sort(function(a,b){return ord(a.r)-ord(b.r);});
   else picked.sort(function(a,b){return a.r.floor-b.r.floor||b.u-a.u;});
   return picked.map(function(x){return {id:x.r.id,min:effMin(x.c),st:'todo',deep:isDeep(x.c)};});
 }
-function buildDay(){
-  var t=todayStr();
-  var manual=(S.day&&S.day.date===t)?S.day.manual:[];
-  S.day={date:t,stops:planStops(manual),manual:manual,phase:'idle',idx:-1,rem:0,endAt:0};
+function newDay(){
+  S.day={date:todayStr(),stops:[],manual:[],skipped:[],tn:0,tm:0,phase:'idle',idx:-1,rem:0,endAt:0};
+  buildSession();
+}
+function buildSession(){
+  var d=S.day;
+  d.stops=planStops(d.manual,d.skipped);
+  d.phase='idle';d.idx=-1;d.rem=0;d.endAt=0;
 }
 function firstTodo(from){var s=S.day.stops;for(var i=Math.max(0,from);i<s.length;i++){if(s[i].st==='todo') return i;}return -1;}
 function nextIdx(){var n=firstTodo(S.day.idx+1);return n<0?firstTodo(0):n;}
@@ -355,7 +363,12 @@ function wake(){try{if('wakeLock' in navigator&&!wl){navigator.wakeLock.request(
 function unwake(){try{if(wl) wl.release();}catch(e){}wl=null;}
 function fmt(ms){var s=Math.ceil(ms/1000);return Math.floor(s/60)+':'+pad(s%60);}
 function remNow(){var d=S.day;if(d.phase==='running') return Math.max(0,d.endAt-Date.now());if(d.phase==='timeup') return 0;return d.rem;}
-function markDone(t){t.st='done';var o=S.rooms[t.id]=S.rooms[t.id]||{};o.last=todayStr();o.n=(o.n||0)+1;}
+function markDone(t){
+  t.st='done';
+  var o=S.rooms[t.id]=S.rooms[t.id]||{};o.last=todayStr();o.n=(o.n||0)+1;
+  var d=S.day;d.tn++;d.tm+=t.min;
+  d.manual=d.manual.filter(function(m){return m!==t.id;});
+}
 function setReady(n){var d=S.day;d.idx=n;d.phase='ready';d.rem=d.stops[n].min*60000;d.endAt=0;}
 function goNext(){
   var d=S.day,n=nextIdx();
@@ -407,19 +420,25 @@ function routeHTML(){
   });
   return h+'</ol>';
 }
+function modeHTML(){
+  return [['count',2,'2 tasks'],['min',15,'15 min'],['min',30,'30 min'],['min',45,'45 min'],['min',60,'60 min']].map(function(o){
+    return '<button data-a="mode" data-k="'+o[0]+'" data-v="'+o[1]+'" aria-pressed="'+(S.mode===o[0]&&S.amt===o[1])+'">'+o[2]+'</button>';
+  }).join('');
+}
 function controlsHTML(){
-  var b=[30,45,60].map(function(m){return '<button data-a="budget" data-v="'+m+'" aria-pressed="'+(S.budget===m)+'">'+m+' min</button>';}).join('');
+  var b=modeHTML();
   var r=[['floor','Planned order'],['urgent','Most urgent first']].map(function(o){return '<button data-a="route" data-v="'+o[0]+'" aria-pressed="'+(S.route===o[0])+'">'+o[1]+'</button>';}).join('');
-  return '<section class="card"><div class="ctl"><span class="lb">Time today</span><div class="opts">'+b+'</div></div>'+
+  return '<section class="card"><div class="ctl"><span class="lb">This session</span><div class="opts">'+b+'</div></div>'+
     '<div class="ctl"><span class="lb">Within each floor</span><div class="opts">'+r+'</div></div>'+
-    '<p class="muted" style="margin-top:12px">Floors always go top, middle, then basement, with anything under Other last. Most urgent first puts the most overdue room at the top of each floor.</p></section>';
+    '<p class="muted" style="margin-top:12px">Each session picks the most overdue tasks, then runs them top floor, middle, basement, then Other. Most urgent first puts the most overdue task at the top of each floor.</p></section>';
 }
 function idleHTML(){
   var d=S.day,total=d.stops.reduce(function(s,t){return s+t.min;},0);
   var wk=[0,6].indexOf(new Date().getDay())>=0;
   var h='<section class="card sum">';
   if(!d.stops.length) h+='<div class="big">Nothing is due</div><p class="muted">Every room is caught up. Add one from the Plan tab if something needs a reset.</p>';
-  else h+='<div class="big">'+d.stops.length+' tasks <span>· '+total+' min</span></div><button class="btn pri" data-a="start-route">Start route</button>';
+  else h+='<div class="big">'+d.stops.length+' tasks <span>· '+total+' min</span></div><button class="btn pri" data-a="start-route">Start</button>';
+  if(d.tn) h+='<p class="muted">So far today: '+d.tn+' tasks, '+d.tm+' min.</p>';
   if(wk) h+='<p class="muted">Weekend: this is whatever is closest to due.</p>';
   h+='</section>'+controlsHTML();
   if(d.stops.length) h+='<section class="card">'+stripHTML()+routeHTML()+'</section>';
@@ -430,8 +449,12 @@ function finishedHTML(){
   var done=d.stops.filter(function(t){return t.st==='done';});
   var mins=done.reduce(function(s,t){return s+t.min;},0);
   var sk=d.stops.filter(function(t){return t.st==='skipped';}).length;
-  return '<section class="card sum"><div class="big">Done for today</div><p class="muted">'+done.length+' tasks, '+mins+' min'+
-    (sk?', '+sk+' skipped. Skipped tasks stay due.':'.')+'</p></section><section class="card">'+stripHTML()+routeHTML()+'</section>';
+  var left=d.stops.some(function(t){return t.st==='todo';});
+  return '<section class="card sum"><div class="big">'+(left?'Stopped for now':'Session done')+'</div>'+
+    '<p class="muted">'+done.length+' tasks, '+mins+' min'+(sk?', '+sk+' skipped. Skipped tasks wait until tomorrow.':'.')+'</p>'+
+    '<p class="muted">So far today: '+d.tn+' tasks, '+d.tm+' min.</p>'+
+    '<div class="ctl"><span class="lb">Next session</span><div class="opts">'+modeHTML()+'</div></div>'+
+    '<button class="btn pri" data-a="another">Start another session</button></section><section class="card">'+stripHTML()+routeHTML()+'</section>';
 }
 function activeHTML(){
   var d=S.day,t=d.stops[d.idx],r=BYID[t.id],ph=d.phase,nx=nextIdx();
@@ -449,6 +472,7 @@ function activeHTML(){
   if(ph==='running') h+='<button class="btn pri big" data-a="pause">Pause</button><div class="row2"><button class="btn sec" data-a="done">Done early</button><button class="btn sec" data-a="skip">Skip</button></div>';
   if(ph==='paused') h+='<button class="btn pri big" data-a="resume">Resume</button><div class="row2"><button class="btn sec" data-a="done">Done early</button><button class="btn sec" data-a="skip">Skip</button></div>';
   if(ph==='timeup') h+='<p class="cue strong">Time is up. Leave it as it is.</p><button class="btn pri big" data-a="next">'+(nx>=0?'Next: '+BYID[d.stops[nx].id].n:'Finish')+'</button>';
+  if(ph==='ready'||ph==='running'||ph==='paused') h+='<button class="link" style="align-self:center" data-a="stop">Stop for now</button>';
   h+='<div>'+stripHTML()+'<div class="strip-cap"><span id="cap"></span><span>'+total+' min route</span></div></div></section>';
   return h;
 }
@@ -546,7 +570,7 @@ function rerenderRow(id){
 function updateAvg(){
   var a=avgMin(),el=$('#avg'),n=$('#avgnote');
   if(el) el.textContent=a;
-  if(n) n.textContent=a<=60?('That leaves about '+(60-a)+' min of your hour for catch-up, interruptions and the rooms closest to due.'):('That is more than an hour a day. Lower a task\'s minutes or visit it less often.');
+  if(n) n.textContent='Spread this over as many short sessions as you like. Each session picks up whatever is most overdue.'+(a>60?' That is more than an hour a day, so lower a task\'s minutes or visit it less often.':'');
 }
 function updateRow(row,r){
   var c=cfg(r);
@@ -560,7 +584,8 @@ function addStop(id){
   var d=S.day,r=BYID[id],c=cfg(r);
   if(d.stops.some(function(t){return t.id===id&&t.st==='todo';})){toast(r.name+' is already on today\'s route');return;}
   if(d.manual.indexOf(id)<0) d.manual.push(id);
-  if(d.phase==='idle'){buildDay();}
+  d.skipped=d.skipped.filter(function(s){return s!==id;});
+  if(d.phase==='idle'){buildSession();}
   else{
     var pos=d.stops.length;
     if(d.phase!=='finished'){
@@ -609,7 +634,7 @@ function setTab(t){
   $('#today').hidden=t!=='today';$('#plan').hidden=t!=='plan';
   $('#tab-today').setAttribute('aria-selected',String(t==='today'));
   $('#tab-plan').setAttribute('aria-selected',String(t==='plan'));
-  if(t==='today'&&dirty&&S.day.phase==='idle'){buildDay();dirty=false;persist();}
+  if(t==='today'&&dirty&&S.day.phase==='idle'){buildSession();dirty=false;persist();}
   if(t==='today') renderToday();
 }
 document.querySelector('.tabs').addEventListener('click',function(e){
@@ -618,13 +643,20 @@ document.querySelector('.tabs').addEventListener('click',function(e){
 $('#today').addEventListener('click',function(e){
   var b=e.target.closest('button[data-a]');if(!b) return;
   var a=b.dataset.a,d=S.day,t=d.stops[d.idx];
-  if(a==='budget'){S.budget=+b.dataset.v;buildDay();persist();renderToday();}
-  else if(a==='route'){S.route=b.dataset.v==='urgent'?'urgent':'floor';buildDay();persist();renderToday();}
+  if(a==='mode'){
+    var v=+b.dataset.v;
+    if(b.dataset.k==='count'){S.mode='count';S.amt=2;}else{S.mode='min';S.amt=[15,30,45,60].indexOf(v)>=0?v:15;}
+    if(d.phase==='idle') buildSession();
+    persist();renderToday();
+  }
+  else if(a==='route'){S.route=b.dataset.v==='urgent'?'urgent':'floor';if(d.phase==='idle') buildSession();persist();renderToday();}
+  else if(a==='another'){buildSession();if(d.stops.length) setReady(0);persist();renderToday();try{window.scrollTo(0,0);}catch(e){}}
+  else if(a==='stop'){unwake();d.phase='finished';d.idx=-1;d.rem=0;d.endAt=0;persist();renderToday();}
   else if(a==='start-route'){ensureAudio();var n=firstTodo(0);if(n>=0){setReady(n);persist();renderToday();}}
   else if(a==='start-timer'||a==='resume') startTimer();
   else if(a==='pause') pauseTimer();
   else if(a==='done'&&t){markDone(t);unwake();goNext();}
-  else if(a==='skip'&&t){t.st='skipped';unwake();goNext();}
+  else if(a==='skip'&&t){t.st='skipped';if(d.skipped.indexOf(t.id)<0) d.skipped.push(t.id);unwake();goNext();}
   else if(a==='next') goNext();
 });
 $('#plan').addEventListener('click',function(e){
@@ -691,7 +723,7 @@ $('#plan').addEventListener('keydown',function(e){
 /* ---------- start ---------- */
 try{S=sanitize(JSON.parse(localStorage.getItem(KEY)||'null'));}catch(e){S=defaults();rebuild(S);}
 normalize();
-if(!S.day||S.day.date!==todayStr()){buildDay();localSave();}
+if(!S.day||S.day.date!==todayStr()){newDay();localSave();}
 $('#date').textContent=new Date().toLocaleDateString(undefined,{weekday:'long',month:'short',day:'numeric'});
 render();
 connect();
